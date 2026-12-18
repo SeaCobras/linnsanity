@@ -476,7 +476,8 @@ footer {
 .chess-feedback {
   text-align: center;
   font-size: 0.9rem;
-  min-height: 1.3em;
+  min-height: 2.6em; /* two lines: your grade, then the reply */
+  white-space: pre-line;
   margin-bottom: 1rem;
 }
 

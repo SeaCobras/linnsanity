@@ -1,12 +1,14 @@
-// chess-trainer-core.js — Phase 2 game logic, DOM-injected so it can run
-// under a test DOM as well as the real browser. See chess-trainer.js for the
-// browser bootstrap that wires this up to the CDN chess.js and the real page.
+// chess-trainer-core.js — game logic, DOM-injected so it can run under a test
+// DOM as well as the real browser. See chess-trainer.js for the browser
+// bootstrap that wires this up to the CDN chess.js, the Stockfish engine
+// (js/engine.js; optional -- without it off-book play is unscored free play)
+// and the real page.
 
 /**
  * Everything below is a single factory so it can be exercised under a fake
  * DOM/fetch in tests without touching the CDN import above.
  */
-export function initTrainer({ fetchImpl, ChessCtor, doc }) {
+export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
   const pickerView = doc.getElementById('picker-view');
   const boardView = doc.getElementById('board-view');
   const colorBtns = doc.querySelectorAll('.chess-color-btn');
@@ -32,6 +34,19 @@ export function initTrainer({ fetchImpl, ChessCtor, doc }) {
   const RANK_POINTS = [100, 75, 50, 25];
   const RANK_LABEL = ['the top book move', 'the 2nd most common move', 'the 3rd most common move', 'a playable but rare choice'];
 
+  // Off-book, Stockfish grades your moves and plays the other side. Loss is in
+  // centipawns versus the engine's own pick; same four tiers as the book ranks.
+  // (Short searches wobble by ~10-15 cp, hence the wider top tier.)
+  const ENGINE_BOT_ELO = 1600;
+  const ENGINE_BOT_MOVETIME_MS = 350;
+  const LOSS_TIERS = [
+    { maxLoss: 15, points: 100, cls: 'feedback-best', label: 'a strong move' },
+    { maxLoss: 35, points: 75, cls: 'feedback-partial', label: 'a good move' },
+    { maxLoss: 80, points: 50, cls: 'feedback-partial', label: 'a small inaccuracy' },
+    { maxLoss: 150, points: 25, cls: 'feedback-miss', label: 'a mistake' },
+    { maxLoss: Infinity, points: 0, cls: 'feedback-miss', label: 'a blunder' },
+  ];
+
   const state = {
     index: null,
     tree: null,
@@ -43,7 +58,20 @@ export function initTrainer({ fetchImpl, ChessCtor, doc }) {
     offBook: false,
     awaitingBot: false,
     score: { totalPoints: 0, gradedMoves: 0 },
+    lastMove: null,
+    // Bumped on every restart / leaving the board. Async work (bot timer,
+    // engine searches) captures it up front and drops its result if it changed.
+    gameId: 0,
+    engineDown: false,
+    engineWarm: false,
+    // The grading line for your last move. The reply (book bot or Stockfish)
+    // is shown underneath it instead of replacing it.
+    verdict: '',
   };
+
+  function engineUsable() {
+    return !!engine && !state.engineDown;
+  }
 
   // ------------------------------------------------------------------
   // Data loading
@@ -123,6 +151,7 @@ export function initTrainer({ fetchImpl, ChessCtor, doc }) {
   }
 
   backBtn.addEventListener('click', () => {
+    abandonPendingWork();
     boardView.hidden = true;
     pickerView.hidden = false;
   });
@@ -133,7 +162,17 @@ export function initTrainer({ fetchImpl, ChessCtor, doc }) {
   // Game lifecycle
   // ------------------------------------------------------------------
 
+  /** Invalidates any bot timer / engine search still in flight. */
+  function abandonPendingWork() {
+    state.gameId += 1;
+    state.awaitingBot = false;
+    if (engine) engine.cancel();
+  }
+
   function startGame() {
+    abandonPendingWork();
+    state.lastMove = null;
+    state.verdict = '';
     state.chess = new ChessCtor();
     state.tree.setup.san.forEach(san => state.chess.move(san));
     state.pathUci = [...state.tree.setup.uci];
@@ -166,7 +205,10 @@ export function initTrainer({ fetchImpl, ChessCtor, doc }) {
    *  square that isn't the side to move, so this doesn't allow illegal play --
    *  it only lifts the "must be YOUR repertoire color" restriction. */
   function canInteract() {
-    return !state.awaitingBot && (state.offBook || isPlayerTurn());
+    if (state.awaitingBot) return false;
+    // With the engine playing the other side, you only move your own color.
+    if (state.offBook && !engineUsable()) return true;
+    return isPlayerTurn();
   }
 
   /** Weighted random pick from a bot node's move pool (weights sum to ~1). */
@@ -189,6 +231,9 @@ export function initTrainer({ fetchImpl, ChessCtor, doc }) {
 
     if (!node) {
       state.offBook = true;
+      if (engineUsable() && !isPlayerTurn()) { engineReply(); return; }
+      // Engine unavailable, or it's your turn: plain status (and free play
+      // for both sides if there's no engine -- see canInteract).
       renderStatus();
       return;
     }
@@ -197,7 +242,9 @@ export function initTrainer({ fetchImpl, ChessCtor, doc }) {
       renderStatus('bot-thinking', 'bot is replying…');
       state.awaitingBot = true;
       renderBoard(); // pieces should stop being draggable while the bot "thinks"
+      const gid = state.gameId;
       setTimeout(() => {
+        if (gid !== state.gameId) return; // restarted / left the board meanwhile
         const choice = pickWeighted(node.moves);
         // Flip this BEFORE applying the move: applyUci() renders the board,
         // and draggable-eligibility is computed at render time. Flipping
@@ -206,14 +253,55 @@ export function initTrainer({ fetchImpl, ChessCtor, doc }) {
         state.awaitingBot = false;
         applyUci(choice.uci);
         const pct = Math.round((choice.weight != null ? choice.weight : choice.freq) * 100);
-        feedbackEl.className = 'chess-feedback feedback-bot';
-        feedbackEl.textContent = `bot played ${choice.san} — around ${pct}% of club games go this way here`;
+        showBotText(`bot played ${choice.san} — around ${pct}% of club games go this way here`);
         advance();
       }, BOT_MOVE_DELAY_MS);
       return;
     }
 
     renderStatus('player-turn', 'your move — find the book continuation');
+  }
+
+  /** Shows the bot's move under your grading line (or alone if there is none). */
+  function showBotText(text) {
+    if (state.verdict) {
+      feedbackEl.textContent = `${state.verdict}\n${text}`;
+    } else {
+      feedbackEl.className = 'chess-feedback feedback-bot';
+      feedbackEl.textContent = text;
+    }
+  }
+
+  /** Off-book bot turn: Stockfish, at a limited strength, answers. */
+  function engineReply() {
+    const gid = state.gameId;
+    state.awaitingBot = true;
+    renderStatus('bot-thinking', engineBusyText('stockfish is replying…'));
+    renderBoard();
+    engine.bestMove(state.chess.fen(), { elo: ENGINE_BOT_ELO, movetime: ENGINE_BOT_MOVETIME_MS }).then(res => {
+      if (gid !== state.gameId) return;
+      state.engineWarm = true;
+      state.awaitingBot = false;
+      const played = applyUci(res.uci);
+      if (played) showBotText(`stockfish replied ${played.san}`);
+      advance();
+    }, err => engineFailed(gid, err));
+  }
+
+  /** First engine use also has to download/start the WASM; say so. */
+  function engineBusyText(text) {
+    return state.engineWarm ? text : `${text} (loading stockfish the first time)`;
+  }
+
+  /** Engine errors other than a deliberate cancel drop us back to free play. */
+  function engineFailed(gid, err) {
+    if (gid !== state.gameId || (err && err.name === 'EngineCancelled')) return;
+    state.engineDown = true;
+    state.awaitingBot = false;
+    feedbackEl.className = 'chess-feedback feedback-miss';
+    feedbackEl.textContent = "stockfish couldn't start, so off-book moves aren't scored — free play";
+    renderBoard();
+    renderStatus();
   }
 
   /** Applies a move already known to be legal & in the tree (the bot's). */
@@ -236,11 +324,13 @@ export function initTrainer({ fetchImpl, ChessCtor, doc }) {
     const match = legal.find(m => m.to === to);
     if (!match) return false;
 
-    // Captured BEFORE the move: this is what we grade against. Only a
-    // genuine "player" node (in-book, your turn) is gradeable -- off-book
-    // hotseat moves have no tree data and aren't scored (that's Phase 5's
-    // job, once Stockfish can evaluate arbitrary positions).
+    // Captured BEFORE the move: this is what we grade against. In-book
+    // (a "player" node) the tree ranks your move; off-book there is no tree,
+    // so Stockfish judges it instead.
     const preNode = !state.offBook ? nodeAt(state.pathUci) : null;
+    const bookNode = preNode && preNode.role === 'player' ? preNode : null;
+    const fenBefore = state.chess.fen();
+    state.verdict = '';
 
     const promotion = match.promotion ? 'q' : undefined;
     const result = state.chess.move({ from, to, promotion });
@@ -249,11 +339,79 @@ export function initTrainer({ fetchImpl, ChessCtor, doc }) {
     state.pathUci = [...state.pathUci, result.lan];
     state.selectedSquare = null;
 
-    if (preNode && preNode.role === 'player') gradeMove(preNode, result.lan);
+    // A book move is ranked from the tree. Anything else -- a move the tree
+    // doesn't list, or any move once off-book -- goes to Stockfish if we have it.
+    const inBookList = bookNode && bookNode.moves.some(m => m.uci === result.lan);
+    const needsEngine = engineUsable() && (state.offBook || (bookNode && !inBookList));
+    if (bookNode && !needsEngine) gradeMove(bookNode, result.lan);
+
+    if (needsEngine) {
+      // Lock the board until the verdict is in, so you can't move twice.
+      state.awaitingBot = true;
+      renderStatus('bot-thinking', engineBusyText('stockfish is checking your move…'));
+      renderBoard(from, to);
+      gradeWithEngine(fenBefore, result, bookNode).then(gid => {
+        if (gid !== state.gameId) return;
+        state.awaitingBot = false;
+        renderBoard(from, to); // re-render so pieces are draggable again
+        advance();
+      });
+      return true;
+    }
 
     renderBoard(from, to);
     advance();
     return true;
+  }
+
+  /** "+0.4" / "-1.2" / "mate in 3" from a centipawn score. */
+  function fmtEval(cp) {
+    if (Math.abs(cp) >= 9000) return (cp > 0 ? 'mate in ' : 'getting mated in ') + (10000 - Math.abs(cp));
+    return (cp >= 0 ? '+' : '') + (cp / 100).toFixed(1);
+  }
+
+  /** SAN for a UCI move in a given position (chess.js does the formatting). */
+  function sanFor(fen, uci) {
+    const probe = new ChessCtor(fen);
+    const m = probe.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci.length > 4 ? uci.slice(4) : undefined });
+    return m ? m.san : uci;
+  }
+
+  /** Stockfish grades the move you just played against its own best move in
+   *  the position before it. Always resolves with the gameId it ran under (the
+   *  caller drops the result if that no longer matches) -- never rejects. */
+  function gradeWithEngine(fenBefore, played, bookNode) {
+    const gid = state.gameId;
+    return engine.evaluate(fenBefore, { uci: played.lan }).then(ev => {
+      if (gid !== state.gameId) return gid;
+      state.engineWarm = true;
+      const loss = Math.max(0, ev.bestCp - ev.playedCp);
+      const tier = LOSS_TIERS.find(t => loss <= t.maxLoss);
+
+      state.score.totalPoints += tier.points;
+      state.score.gradedMoves += 1;
+      renderScore();
+
+      const lead = bookNode ? 'not in the book list — ' : 'off book — ';
+      const mine = `${played.san} (${fmtEval(ev.playedCp)})`;
+      const topChoice = ev.bestUci === played.lan;
+      const bestSan = topChoice ? played.san : sanFor(fenBefore, ev.bestUci);
+      feedbackEl.className = 'chess-feedback ' + tier.cls;
+      feedbackEl.textContent = topChoice
+        ? `${lead}${mine} is Stockfish's top choice (+${tier.points})`
+        : `${lead}${mine} is ${tier.label} (+${tier.points}); Stockfish prefers ${bestSan} (${fmtEval(ev.bestCp)})`;
+      state.verdict = feedbackEl.textContent;
+      return gid;
+    }, err => {
+      engineFailed(gid, err);
+      if (gid !== state.gameId || (err && err.name === 'EngineCancelled')) return gid;
+      // Engine is gone: keep the old behaviour for a book miss.
+      if (bookNode) {
+        gradeMove(bookNode, played.lan);
+        feedbackEl.textContent += "\nstockfish couldn't start, so off-book moves aren't scored";
+      }
+      return gid;
+    });
   }
 
   /** Ranks the played move against a player node's book list and scores it.
@@ -281,13 +439,14 @@ export function initTrainer({ fetchImpl, ChessCtor, doc }) {
       feedbackEl.className = 'chess-feedback feedback-miss';
       feedbackEl.textContent = `not a tracked continuation (+0) — the book move here was ${best.san} (${bestPct}% of games)`;
     }
+    state.verdict = feedbackEl.textContent;
   }
 
   function renderScore() {
     const { totalPoints, gradedMoves } = state.score;
     if (!gradedMoves) { scoreEl.textContent = ''; return; }
     const avg = Math.round(totalPoints / gradedMoves);
-    scoreEl.textContent = `${totalPoints} pts across ${gradedMoves} book move${gradedMoves === 1 ? '' : 's'} — ${avg}% average`;
+    scoreEl.textContent = `${totalPoints} pts across ${gradedMoves} graded move${gradedMoves === 1 ? '' : 's'} — ${avg}% average`;
   }
 
   // ------------------------------------------------------------------
@@ -295,6 +454,10 @@ export function initTrainer({ fetchImpl, ChessCtor, doc }) {
   // ------------------------------------------------------------------
 
   function renderBoard(lastFrom, lastTo) {
+    // A bare renderBoard() (e.g. when the bot starts thinking) keeps the
+    // previous last-move highlight instead of dropping it.
+    if (lastFrom === undefined) [lastFrom, lastTo] = state.lastMove || [];
+    else state.lastMove = [lastFrom, lastTo];
     boardEl.innerHTML = '';
     const flip = state.opening.playerColor === 'black';
     const board = state.chess.board(); // row0=rank8..row7=rank1, col0=a..col7=h
@@ -424,9 +587,11 @@ export function initTrainer({ fetchImpl, ChessCtor, doc }) {
       statusEl.textContent = 'draw';
       return;
     }
-    if (state.offBook) {
+    if (state.offBook && !text) {
       statusEl.className = 'chess-status off-book';
-      statusEl.textContent = "you're off the studied line — free play (not scored yet)";
+      statusEl.textContent = engineUsable()
+        ? "you're off the studied line — stockfish is playing the other side and grading your moves"
+        : "you're off the studied line — free play (not scored)";
       return;
     }
     statusEl.className = 'chess-status ' + (cls || '');
