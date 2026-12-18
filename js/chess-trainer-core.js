@@ -47,6 +47,12 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
     { maxLoss: Infinity, points: 0, cls: 'feedback-miss', label: 'a blunder' },
   ];
 
+  // Lichess (and so the opening trees) write castling as king-takes-rook,
+  // e.g. e8h8; chess.js and Stockfish use the king's real destination, e8g8.
+  // pathUci and the tree keys use the tree's form, the engine/chess.js the other.
+  const CASTLE_TREE_TO_STD = { e1h1: 'e1g1', e1a1: 'e1c1', e8h8: 'e8g8', e8a8: 'e8c8' };
+  const CASTLE_STD_TO_TREE = { e1g1: 'e1h1', e1c1: 'e1a1', e8g8: 'e8h8', e8c8: 'e8a8' };
+
   const state = {
     index: null,
     tree: null,
@@ -251,7 +257,13 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
         // after would bake "not your turn yet" into that render and nothing
         // would become interactive until some unrelated re-render happened.
         state.awaitingBot = false;
-        applyUci(choice.uci);
+        if (!applyUci(choice.uci)) {
+          // The tree's move isn't playable here. Don't retry it forever:
+          // treat it as the end of the book and carry on from here.
+          state.offBook = true;
+          advance();
+          return;
+        }
         const pct = Math.round((choice.weight != null ? choice.weight : choice.freq) * 100);
         showBotText(`bot played ${choice.san} — around ${pct}% of club games go this way here`);
         advance();
@@ -306,14 +318,22 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
 
   /** Applies a move already known to be legal & in the tree (the bot's). */
   function applyUci(uci) {
-    const from = uci.slice(0, 2);
-    const to = uci.slice(2, 4);
-    const promotion = uci.length > 4 ? uci.slice(4) : undefined;
+    // King-takes-rook castling from the tree -> the king's real destination.
+    const mover = state.chess.get(uci.slice(0, 2));
+    const std = mover && mover.type === 'k' && CASTLE_TREE_TO_STD[uci] ? CASTLE_TREE_TO_STD[uci] : uci;
+    const from = std.slice(0, 2);
+    const to = std.slice(2, 4);
+    const promotion = std.length > 4 ? std.slice(4) : undefined;
     const result = state.chess.move({ from, to, promotion });
     if (!result) return null; // tree/engine disagreement; shouldn't happen, but don't crash the board
     state.pathUci = [...state.pathUci, uci];
     renderBoard(from, to);
     return result;
+  }
+
+  /** The move in the tree's UCI form (differs from chess.js only for castling). */
+  function treeUciOf(result) {
+    return /^O-O/.test(result.san) && CASTLE_STD_TO_TREE[result.lan] ? CASTLE_STD_TO_TREE[result.lan] : result.lan;
   }
 
   /** Applies a move from user input (click or drag), after legality check. */
@@ -336,21 +356,22 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
     const result = state.chess.move({ from, to, promotion });
     if (!result) return false;
 
-    state.pathUci = [...state.pathUci, result.lan];
+    const treeUci = treeUciOf(result);
+    state.pathUci = [...state.pathUci, treeUci];
     state.selectedSquare = null;
 
     // A book move is ranked from the tree. Anything else -- a move the tree
     // doesn't list, or any move once off-book -- goes to Stockfish if we have it.
-    const inBookList = bookNode && bookNode.moves.some(m => m.uci === result.lan);
+    const inBookList = bookNode && bookNode.moves.some(m => m.uci === treeUci);
     const needsEngine = engineUsable() && (state.offBook || (bookNode && !inBookList));
-    if (bookNode && !needsEngine) gradeMove(bookNode, result.lan);
+    if (bookNode && !needsEngine) gradeMove(bookNode, treeUci);
 
     if (needsEngine) {
       // Lock the board until the verdict is in, so you can't move twice.
       state.awaitingBot = true;
       renderStatus('bot-thinking', engineBusyText('stockfish is checking your move…'));
       renderBoard(from, to);
-      gradeWithEngine(fenBefore, result, bookNode).then(gid => {
+      gradeWithEngine(fenBefore, result, treeUci, bookNode).then(gid => {
         if (gid !== state.gameId) return;
         state.awaitingBot = false;
         renderBoard(from, to); // re-render so pieces are draggable again
@@ -380,7 +401,7 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
   /** Stockfish grades the move you just played against its own best move in
    *  the position before it. Always resolves with the gameId it ran under (the
    *  caller drops the result if that no longer matches) -- never rejects. */
-  function gradeWithEngine(fenBefore, played, bookNode) {
+  function gradeWithEngine(fenBefore, played, treeUci, bookNode) {
     const gid = state.gameId;
     return engine.evaluate(fenBefore, { uci: played.lan }).then(ev => {
       if (gid !== state.gameId) return gid;
@@ -407,7 +428,7 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
       if (gid !== state.gameId || (err && err.name === 'EngineCancelled')) return gid;
       // Engine is gone: keep the old behaviour for a book miss.
       if (bookNode) {
-        gradeMove(bookNode, played.lan);
+        gradeMove(bookNode, treeUci);
         feedbackEl.textContent += "\nstockfish couldn't start, so off-book moves aren't scored";
       }
       return gid;
