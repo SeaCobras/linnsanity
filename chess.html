@@ -25,12 +25,21 @@
     <h2 id="opening-title"></h2>
     <p id="chess-status" class="chess-status" aria-live="polite"></p>
     <p id="chess-feedback" class="chess-feedback" aria-live="polite"></p>
+    <p id="chess-review" class="chess-review" aria-live="polite" hidden></p>
     <div class="chess-board-wrapper">
       <div class="chess-board" id="chess-board"></div>
     </div>
     <p id="chess-score" class="chess-score"></p>
     <div class="chess-controls">
+      <button class="chess-btn" id="back-move-btn" type="button" disabled>&#8617; move back</button>
+      <button class="chess-btn" id="view-prev-btn" type="button" aria-label="previous position" title="previous position (left arrow)" disabled>&lsaquo;</button>
+      <button class="chess-btn" id="view-next-btn" type="button" aria-label="next position" title="next position (right arrow)" disabled>&rsaquo;</button>
       <button class="chess-btn" id="reset-btn" type="button">restart this line</button>
+    </div>
+    <div class="chess-rating">
+      <label for="rating-input">bot rating <output id="rating-value" for="rating-input">1600</output></label>
+      <input id="rating-input" type="range" min="800" max="3000" step="100" value="1600">
+      <p id="rating-note" class="chess-rating-note" hidden>below 1300 is approximate &mdash; the bot makes human-like mistakes instead of playing at a measured rating</p>
     </div>
   </div>
 </main>

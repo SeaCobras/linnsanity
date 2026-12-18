@@ -20,4 +20,6 @@ initTrainer({
   ChessCtor: Chess,
   doc: document,
   engine,
+  // Reading window.localStorage itself can throw when site data is blocked.
+  storage: (() => { try { return window.localStorage; } catch (err) { return null; } })(),
 });

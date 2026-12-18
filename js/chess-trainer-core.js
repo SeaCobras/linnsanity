@@ -8,7 +8,7 @@
  * Everything below is a single factory so it can be exercised under a fake
  * DOM/fetch in tests without touching the CDN import above.
  */
-export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
+export function initTrainer({ fetchImpl, ChessCtor, doc, engine, storage }) {
   const pickerView = doc.getElementById('picker-view');
   const boardView = doc.getElementById('board-view');
   const colorBtns = doc.querySelectorAll('.chess-color-btn');
@@ -16,6 +16,13 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
   const pickerErrorEl = doc.getElementById('picker-error');
   const backBtn = doc.getElementById('back-btn');
   const resetBtn = doc.getElementById('reset-btn');
+  const backMoveBtn = doc.getElementById('back-move-btn');
+  const prevBtn = doc.getElementById('view-prev-btn');
+  const nextBtn = doc.getElementById('view-next-btn');
+  const reviewEl = doc.getElementById('chess-review');
+  const ratingEl = doc.getElementById('rating-input');
+  const ratingOutEl = doc.getElementById('rating-value');
+  const ratingNoteEl = doc.getElementById('rating-note');
   const boardEl = doc.getElementById('chess-board');
   const statusEl = doc.getElementById('chess-status');
   const feedbackEl = doc.getElementById('chess-feedback');
@@ -37,8 +44,35 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
   // Off-book, Stockfish grades your moves and plays the other side. Loss is in
   // centipawns versus the engine's own pick; same four tiers as the book ranks.
   // (Short searches wobble by ~10-15 cp, hence the wider top tier.)
-  const ENGINE_BOT_ELO = 1600;
   const ENGINE_BOT_MOVETIME_MS = 350;
+
+  // Bot strength: a slider in steps of 100, remembered between visits.
+  const RATING_KEY = 'chess-bot-rating';
+  const RATING_MIN = 800;
+  const RATING_MAX = 3000;
+  const RATING_STEP = 100;
+  const RATING_DEFAULT = 1600;
+  const RATING_APPROX_BELOW = 1300; // engine.js weak mode (below 1320) isn't a measured rating
+
+  function clampRating(n) {
+    const v = Math.round(Number(n) / RATING_STEP) * RATING_STEP;
+    if (!Number.isFinite(v)) return RATING_DEFAULT;
+    return Math.min(RATING_MAX, Math.max(RATING_MIN, v));
+  }
+
+  // localStorage can be missing, blocked or full -- never let that break the page.
+  function loadRating() {
+    try {
+      const v = storage && storage.getItem(RATING_KEY);
+      return v == null ? RATING_DEFAULT : clampRating(v);
+    } catch (err) {
+      return RATING_DEFAULT;
+    }
+  }
+
+  function saveRating(n) {
+    try { if (storage) storage.setItem(RATING_KEY, String(n)); } catch (err) { /* not saved; fine */ }
+  }
   const LOSS_TIERS = [
     { maxLoss: 15, points: 100, cls: 'feedback-best', label: 'a strong move' },
     { maxLoss: 35, points: 75, cls: 'feedback-partial', label: 'a good move' },
@@ -73,6 +107,13 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
     // The grading line for your last move. The reply (book bot or Stockfish)
     // is shown underneath it instead of replacing it.
     verdict: '',
+    botElo: loadRating(),
+    // Every position so far (index 0 = the standard start, then each setup move
+    // and each played move), for arrow-key review. viewIdx null = the live game.
+    positions: [],
+    viewIdx: null,
+    // One snapshot per move of yours, taken just before you play it ("move back").
+    history: [],
   };
 
   function engineUsable() {
@@ -180,7 +221,10 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
     state.lastMove = null;
     state.verdict = '';
     state.chess = new ChessCtor();
-    state.tree.setup.san.forEach(san => state.chess.move(san));
+    state.positions = [{ fen: state.chess.fen(), lastMove: null, san: null }];
+    state.tree.setup.san.forEach(san => recordPosition(state.chess.move(san)));
+    state.history = [];
+    state.viewIdx = null;
     state.pathUci = [...state.tree.setup.uci];
     state.offBook = false;
     state.selectedSquare = null;
@@ -211,7 +255,7 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
    *  square that isn't the side to move, so this doesn't allow illegal play --
    *  it only lifts the "must be YOUR repertoire color" restriction. */
   function canInteract() {
-    if (state.awaitingBot) return false;
+    if (state.awaitingBot || state.viewIdx !== null) return false; // thinking, or reviewing a past position
     // With the engine playing the other side, you only move your own color.
     if (state.offBook && !engineUsable()) return true;
     return isPlayerTurn();
@@ -290,7 +334,7 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
     state.awaitingBot = true;
     renderStatus('bot-thinking', engineBusyText('stockfish is replying…'));
     renderBoard();
-    engine.bestMove(state.chess.fen(), { elo: ENGINE_BOT_ELO, movetime: ENGINE_BOT_MOVETIME_MS }).then(res => {
+    engine.bestMove(state.chess.fen(), { elo: state.botElo, movetime: ENGINE_BOT_MOVETIME_MS }).then(res => {
       if (gid !== state.gameId) return;
       state.engineWarm = true;
       state.awaitingBot = false;
@@ -327,14 +371,123 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
     const result = state.chess.move({ from, to, promotion });
     if (!result) return null; // tree/engine disagreement; shouldn't happen, but don't crash the board
     state.pathUci = [...state.pathUci, uci];
+    recordPosition(result);
     renderBoard(from, to);
     return result;
+  }
+
+  /** Remembers the position after a move so arrow-key review can show it. */
+  function recordPosition(result) {
+    state.positions.push({ fen: state.chess.fen(), lastMove: [result.from, result.to], san: result.san });
   }
 
   /** The move in the tree's UCI form (differs from chess.js only for castling). */
   function treeUciOf(result) {
     return /^O-O/.test(result.san) && CASTLE_STD_TO_TREE[result.lan] ? CASTLE_STD_TO_TREE[result.lan] : result.lan;
   }
+
+  // ------------------------------------------------------------------
+  // Move back (retry) and arrow-key review
+  // ------------------------------------------------------------------
+
+  /** Rewinds to just before your last move -- which also drops the reply it
+   *  got -- so you can look for a better one. Points for the undone moves go
+   *  with them, so retrying can't be used to farm score. */
+  function moveBack() {
+    if (!state.history.length) return;
+    abandonPendingWork();
+    const snap = state.history.pop();
+    state.chess = new ChessCtor(snap.fen);
+    state.positions.length = snap.posLen;
+    state.pathUci = snap.pathUci;
+    state.offBook = snap.offBook;
+    state.score = snap.score;
+    state.lastMove = snap.lastMove;
+    state.verdict = snap.verdict;
+    state.selectedSquare = null;
+    state.viewIdx = null;
+    feedbackEl.className = snap.fbCls;
+    feedbackEl.textContent = snap.fbText;
+    renderScore();
+    renderBoard();
+    advance();
+  }
+
+  /** Steps the read-only review view; stepping past the newest position
+   *  returns to the live game. */
+  function stepView(delta) {
+    const last = state.positions.length - 1;
+    const cur = state.viewIdx === null ? last : state.viewIdx;
+    const next = Math.max(0, Math.min(last, cur + delta));
+    setView(next === last ? null : next);
+  }
+
+  function setView(idx) {
+    state.viewIdx = idx;
+    state.selectedSquare = null;
+    renderBoard();
+  }
+
+  /** "3. Bc4" / "4… Nf6" for the position after ply `i`. */
+  function plyLabel(i) {
+    if (i === 0) return 'the starting position';
+    const san = state.positions[i].san;
+    return `after ${Math.ceil(i / 2)}${i % 2 ? '.' : '…'} ${san}`;
+  }
+
+  function renderControls() {
+    const viewing = state.viewIdx !== null;
+    const last = state.positions.length - 1;
+    backMoveBtn.disabled = !state.history.length;
+    prevBtn.disabled = (viewing ? state.viewIdx : last) <= 0;
+    nextBtn.disabled = !viewing;
+    reviewEl.hidden = !viewing;
+    if (viewing) {
+      reviewEl.textContent = `reviewing ${plyLabel(state.viewIdx)} (${state.viewIdx} of ${last}) — → to step forward, Esc to return to the game`;
+    }
+  }
+
+  backMoveBtn.addEventListener('click', moveBack);
+  prevBtn.addEventListener('click', () => stepView(-1));
+  nextBtn.addEventListener('click', () => stepView(1));
+
+  doc.addEventListener('keydown', e => {
+    if (boardView.hidden || !state.positions.length) return;
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    // Arrow keys belong to a focused slider/field -- don't hijack them.
+    const t = e.target;
+    const tag = t && t.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || (t && t.isContentEditable)) return;
+    if (e.key === 'ArrowLeft') stepView(-1);
+    else if (e.key === 'ArrowRight') stepView(1);
+    else if (e.key === 'Home') setView(state.positions.length > 1 ? 0 : null);
+    else if (e.key === 'End' || (e.key === 'Escape' && state.viewIdx !== null)) setView(null);
+    else return;
+    e.preventDefault();
+  });
+
+  // ------------------------------------------------------------------
+  // Bot rating slider
+  // ------------------------------------------------------------------
+
+  function renderRating() {
+    const v = clampRating(ratingEl.value);
+    ratingOutEl.textContent = v;
+    ratingNoteEl.hidden = v >= RATING_APPROX_BELOW;
+  }
+
+  ratingEl.min = RATING_MIN;
+  ratingEl.max = RATING_MAX;
+  ratingEl.step = RATING_STEP;
+  ratingEl.value = state.botElo;
+  renderRating();
+  ratingEl.addEventListener('input', renderRating); // live readout while dragging
+  ratingEl.addEventListener('change', () => {
+    state.botElo = clampRating(ratingEl.value);
+    saveRating(state.botElo);
+    renderRating();
+    ratingEl.blur(); // otherwise the arrow keys keep moving the slider instead of the review
+  });
 
   /** Applies a move from user input (click or drag), after legality check. */
   function attemptMove(from, to) {
@@ -350,12 +503,25 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
     const preNode = !state.offBook ? nodeAt(state.pathUci) : null;
     const bookNode = preNode && preNode.role === 'player' ? preNode : null;
     const fenBefore = state.chess.fen();
+    const snapshot = {
+      fen: fenBefore,
+      posLen: state.positions.length,
+      pathUci: [...state.pathUci],
+      offBook: state.offBook,
+      score: { ...state.score },
+      lastMove: state.lastMove,
+      verdict: state.verdict,
+      fbCls: feedbackEl.className,
+      fbText: feedbackEl.textContent,
+    };
     state.verdict = '';
 
     const promotion = match.promotion ? 'q' : undefined;
     const result = state.chess.move({ from, to, promotion });
     if (!result) return false;
 
+    state.history.push(snapshot);
+    recordPosition(result);
     const treeUci = treeUciOf(result);
     state.pathUci = [...state.pathUci, treeUci];
     state.selectedSquare = null;
@@ -479,11 +645,19 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
     // previous last-move highlight instead of dropping it.
     if (lastFrom === undefined) [lastFrom, lastTo] = state.lastMove || [];
     else state.lastMove = [lastFrom, lastTo];
+    // While reviewing, draw the chosen past position instead of the live game
+    // (async replies keep updating the live game underneath).
+    let shown = state.chess;
+    if (state.viewIdx !== null) {
+      const pos = state.positions[state.viewIdx];
+      shown = new ChessCtor(pos.fen);
+      [lastFrom, lastTo] = pos.lastMove || [];
+    }
     boardEl.innerHTML = '';
     const flip = state.opening.playerColor === 'black';
-    const board = state.chess.board(); // row0=rank8..row7=rank1, col0=a..col7=h
+    const board = shown.board(); // row0=rank8..row7=rank1, col0=a..col7=h
     const own = wantsColor();
-    const turnColor = state.chess.turn();
+    const turnColor = shown.turn();
 
     for (let displayRow = 0; displayRow < 8; displayRow++) {
       for (let displayCol = 0; displayCol < 8; displayCol++) {
@@ -546,6 +720,7 @@ export function initTrainer({ fetchImpl, ChessCtor, doc, engine }) {
       }
     }
 
+    renderControls();
     if (state.selectedSquare) highlightSquares(state.selectedSquare);
   }
 

@@ -100,6 +100,11 @@ The one exception to "no modules": the trainer is native ES modules, still with 
 
 If the engine can't start, off-book play falls back to unscored free play.
 
+Player controls in the trainer:
+- **Bot rating slider (800–3000, steps of 100):** saved in `localStorage` (`chess-bot-rating`). 1320+ uses Stockfish's own `UCI_Elo` limiter; below that, `engine.js` "weak mode" samples one of Stockfish's top lines with a rating-dependent temperature (approximate, not a measured rating). Grading always uses full-strength Stockfish.
+- **Move back:** every move of yours snapshots the game first; the button restores the last snapshot (dropping the bot's reply and the points for the undone move).
+- **Review:** left/right arrows (or the ‹ › buttons) step through every past position read-only; Esc/End returns to the live game. The live game keeps running underneath if a reply lands while you're reviewing.
+
 ---
 
 ## Intentional Omissions
