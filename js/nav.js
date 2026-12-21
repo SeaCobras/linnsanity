@@ -1,6 +1,7 @@
 document.addEventListener('DOMContentLoaded', () => {
   const pages = [
     { name: 'about', href: '/', file: 'index.html' },
+    { name: 'resume', href: '/resume', file: 'resume.html' },
     { name: 'photos', href: '/photos', file: 'photos.html' },
     { name: 'games', href: '/games', file: 'games.html' },
     { name: 'files', href: '/files', file: 'files.html' },

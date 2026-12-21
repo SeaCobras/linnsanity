@@ -14,6 +14,8 @@ Each page is a standalone `.html` file. They share:
 - A `<script src="/js/nav.js" defer></script>` tag that injects the nav bar
 - No shared templating — duplication is intentional to avoid build complexity
 
+`resume.html` is static content (highlights, skill tags, Security+ badge, download button for `downloads/jake-linnell-resume.pdf`). The PDF is the web copy with no phone or email, since the repo and site are public. After passing Security+, swap the `badge` span for `badge badge-done` (see the comment in the file).
+
 ### `js/theme.js`
 Loaded in `<head>` on every page. Applies the saved theme (`localStorage['theme']`, default light) to `<html data-theme>` before first paint, exposes `window.theme.get/set/toggle`, and fires a `themechange` event on `window`. `nav.js` renders the toggle button; Snake and Tetris re-read their `--game-*` colors on `themechange`.
 
@@ -27,7 +29,7 @@ Single stylesheet for the entire site. Light tokens in `:root`, dark overrides i
 
 ### `js/nav.js`
 Runs on every page. On `DOMContentLoaded`:
-1. Builds a `<nav>` element with the site logo and four links
+1. Builds a `<nav>` element with the site logo and five links (about, resume, photos, games, files)
 2. Detects the current page by comparing `window.location.pathname` to known routes
 3. Adds `.active` class to the matching link
 4. Inserts the nav before the first child of `<body>`
