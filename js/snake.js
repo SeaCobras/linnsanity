@@ -12,14 +12,25 @@
   const ROWS = canvas.height / GRID;
   const TICK_MS = 120;
 
-  const COLORS = {
-    bg: '#0a0a0a',
-    grid: '#111',
-    snake: '#00ff88',
-    snakeHead: '#00ffaa',
-    food: '#ff5555',
-    foodGlow: 'rgba(255, 85, 85, 0.3)',
-  };
+  // Colors come from the --game-* tokens in css/style.css so they follow the
+  // light/dark theme; re-read on 'themechange' (see js/theme.js).
+  function readColors() {
+    const css = getComputedStyle(document.documentElement);
+    const v = name => css.getPropertyValue(name).trim();
+    return {
+      bg: v('--game-bg'),
+      grid: v('--game-grid'),
+      snake: v('--game-snake'),
+      snakeHead: v('--game-snake-head'),
+      food: v('--game-food'),
+      foodGlow: v('--game-food-glow'),
+    };
+  }
+  let COLORS = readColors();
+  window.addEventListener('themechange', () => {
+    COLORS = readColors();
+    draw();
+  });
 
   let snake, direction, nextDirection, food, score, highScore, running, gameLoop;
 

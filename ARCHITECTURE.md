@@ -14,8 +14,11 @@ Each page is a standalone `.html` file. They share:
 - A `<script src="/js/nav.js" defer></script>` tag that injects the nav bar
 - No shared templating — duplication is intentional to avoid build complexity
 
+### `js/theme.js`
+Loaded in `<head>` on every page. Applies the saved theme (`localStorage['theme']`, default light) to `<html data-theme>` before first paint, exposes `window.theme.get/set/toggle`, and fires a `themechange` event on `window`. `nav.js` renders the toggle button; Snake and Tetris re-read their `--game-*` colors on `themechange`.
+
 ### `css/style.css`
-Single stylesheet for the entire site. Organized in sections:
+Single stylesheet for the entire site. Light tokens in `:root`, dark overrides in `:root[data-theme="dark"]`. Organized in sections:
 1. CSS variables (design tokens)
 2. Reset / base styles
 3. Navigation
